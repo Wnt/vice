@@ -399,18 +399,24 @@ static int sym_to_rowcol(long sym, int *row, int *col)
 }
 
 /* RESTORE is not in the matrix at all: it is a line to the NMI input, on rows
-   the keymap marks as negative. The KERNAL never scans it, so it cannot merge
-   with another key, and it only does its job while RUN/STOP is DOWN. */
-static int rowcol_is_level(int row, int col)
+   the keymap marks as negative (and such a line never enters keyconvmap). The
+   KERNAL never scans it, so it cannot merge with another key, and it only does
+   its job while RUN/STOP is DOWN: the pacing treats it as a level. */
+static int ent_is_restore(const key_ent_t *e)
 {
-    return row == KBD_ROW_RESTORE_1 || row == KBD_ROW_RESTORE_2
-           || key_is_modifier(row, col);
+    if (e->kind == KEY_KIND_SYM) {
+        return e->sym == key_ctrl_restore1 || e->sym == key_ctrl_restore2;
+    }
+    return e->row == KBD_ROW_RESTORE_1 || e->row == KBD_ROW_RESTORE_2;
 }
 
 static int ent_is_modifier(const key_ent_t *e)
 {
     int row, col;
 
+    if (ent_is_restore(e)) {
+        return 1;
+    }
     if (e->kind == KEY_KIND_SYM) {
         switch (e->sym) {
             case XKS_SHIFT_L: case XKS_SHIFT_R:
@@ -420,16 +426,12 @@ static int ent_is_modifier(const key_ent_t *e)
             default:
                 break;
         }
-        /* a keymap line on RESTORE never enters keyconvmap */
-        if (e->sym == key_ctrl_restore1 || e->sym == key_ctrl_restore2) {
-            return 1;
-        }
         if (sym_to_rowcol(e->sym, &row, &col)) {
             return key_is_modifier(row, col);
         }
         return 0;
     }
-    return rowcol_is_level(e->row, e->col);
+    return key_is_modifier(e->row, e->col);
 }
 
 static void track_host_mod(long sym, int pressed)
@@ -689,6 +691,13 @@ static void key_drain(void)
 
         gate = (e->val == 1) ? (st->up_frame + ctl_gap_frames)
                              : (st->down_frame + ctl_hold_frames);
+        /* The NMI handler does not read the matrix, it reads the STOP flag the
+           jiffy interrupt left behind. RUN/STOP and RESTORE in one frame (an
+           on-screen key sends both at once) would find the flag still clear. */
+        if (e->val == 1 && ent_is_restore(e)
+            && gate < ctl_key_edge_frame + ctl_hold_frames) {
+            gate = ctl_key_edge_frame + ctl_hold_frames;
+        }
         if (ctl_frame < gate) {
             if (mod_key) {
                 bar_mod = 1;
