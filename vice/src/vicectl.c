@@ -74,7 +74,8 @@
       - VICE_CTL_KEY_EXCL=1 additionally serializes non-modifier presses: a
         press waits until no other non-modifier key is down. Modifiers are
         exempt by matrix position (key_is_modifier()), because a held shift is a
-        level, not a keystroke.
+        level, not a keystroke. So is RESTORE: under the gate its press waited
+        for RUN/STOP to come up, and RUN/STOP + RESTORE did nothing.
     Pacing is PER KEY, not global: a global slot is the ~6 keys/second ceiling
     that the MAME campaign had to remove.
 
@@ -397,6 +398,15 @@ static int sym_to_rowcol(long sym, int *row, int *col)
     return 0;
 }
 
+/* RESTORE is not in the matrix at all: it is a line to the NMI input, on rows
+   the keymap marks as negative. The KERNAL never scans it, so it cannot merge
+   with another key, and it only does its job while RUN/STOP is DOWN. */
+static int rowcol_is_level(int row, int col)
+{
+    return row == KBD_ROW_RESTORE_1 || row == KBD_ROW_RESTORE_2
+           || key_is_modifier(row, col);
+}
+
 static int ent_is_modifier(const key_ent_t *e)
 {
     int row, col;
@@ -410,12 +420,16 @@ static int ent_is_modifier(const key_ent_t *e)
             default:
                 break;
         }
+        /* a keymap line on RESTORE never enters keyconvmap */
+        if (e->sym == key_ctrl_restore1 || e->sym == key_ctrl_restore2) {
+            return 1;
+        }
         if (sym_to_rowcol(e->sym, &row, &col)) {
             return key_is_modifier(row, col);
         }
         return 0;
     }
-    return key_is_modifier(e->row, e->col);
+    return rowcol_is_level(e->row, e->col);
 }
 
 static void track_host_mod(long sym, int pressed)

@@ -218,7 +218,6 @@ colon 5 5 16
 comma 5 7 8
 dollar 1 3 1
 equal 6 5 8
-End   6 5 1
 # page down -> arrow up
 # page down+shift -> pi
 # arrow up - 0
