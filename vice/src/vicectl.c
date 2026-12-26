@@ -128,6 +128,23 @@
     mechanisms of unit 8, or units 8 and 9. A 1541 dims its lamp by switching it
     fast; the line goes out when the lamp passes LAMP_LIT, not on every shade.
 
+    POINTER (VICE_CTL_PTR=geos, a C64 station that runs GEOS).
+
+      PTR <x> <y> <w> <h> <buttons>   the visitor's pointer at x,y of a picture
+                                      w by h, bit 0 of buttons the left button
+
+    GEOS keeps its pointer's place in two variables, mouseXPos and mouseYPos,
+    which its input driver moves by what the mouse on the control port did. PTR
+    puts the place there, between two frames, as the driver would: the arrow is
+    where the visitor points, with no counting of steps to go wrong. The button
+    is the emulated mouse's own (-mouse -controlport1device 3), on the control
+    port, and GEOS's driver reads it there. Nothing is written unless GEOS is in
+    the machine AND the KERNAL ROM is out of the way (bit 1 of the 6510's port),
+    which is how GEOS runs and BASIC never does: the same two addresses are
+    BASIC's current line number.
+    A button edge stays for VICE_CTL_PTR_HOLD frames, so a quick click is seen;
+    moves between two edges coalesce to the last one.
+
     ENV (all optional; the gate is the only one that must be set):
       VICE_CTL_SOCK       listener path; unset/empty => this file does nothing
                           at all and the binary behaves exactly like upstream
@@ -138,6 +155,8 @@
                           needs (or any other modifier edge) reached the
                           machine; enables shift staging. 0 = the pre-lead
                           engine, byte for byte                          [0]
+      VICE_CTL_PTR        "geos" => the PTR verb works; the banner says so
+      VICE_CTL_PTR_HOLD   frames a button edge stays                      [2]
       VICE_CTL_TRACE      1 => one line per applied edge on stderr        [0]
 */
 
@@ -165,6 +184,8 @@
 #include "machine.h"
 #include "machine-video.h"
 #include "maincpu.h"
+#include "mem.h"
+#include "mousedrv.h"
 #include "screenshot.h"
 #include "sound.h"
 #include "vsync.h"
@@ -967,6 +988,117 @@ static void ctl_snapshot_request(ctl_cmd_t *c, const char *path, int load)
     interrupt_maincpu_trigger_trap(ctl_snapshot_trap, (void *)s);
 }
 
+/* -------------------------------------------------------------- pointer */
+
+/* GEOS 2.0's variables and the text it leaves for whoever wants to start it
+   again ("The Official GEOS Programmer's Reference Guide", appendix) */
+#define GEOS_MOUSE_X    0x003a  /* two bytes */
+#define GEOS_MOUSE_Y    0x003c
+#define GEOS_BOOT_NAME  0xc006
+/* where the VIC-II's 320x200 dots lie in VICE's 384x272 picture (PAL) */
+#define PTR_WIDE        384
+#define PTR_HIGH        272
+#define PTR_LEFT        32
+#define PTR_TOP         35
+#define PTR_QUEUE       64
+
+typedef struct {
+    int x, y, down;
+} ptr_ent_t;
+
+static int ctl_ptr = 0;                     /* VICE_CTL_PTR */
+static long ctl_ptr_hold = 2;
+static ptr_ent_t ctl_ptr_queue[PTR_QUEUE];  /* emulation thread only */
+static int ctl_ptr_len = 0;
+static int ctl_ptr_down = 0;                /* the button the machine has */
+static long ctl_ptr_edge_frame = -100000;
+
+static int geos_is_there(void)
+{
+    static const char name[] = "GEOS BOOT";
+    int cpu = mem_bank_from_name("cpu");
+    int ram = mem_bank_from_name("ram");
+    unsigned int i;
+
+    if (cpu < 0 || ram < 0 || (mem_bank_peek(cpu, 1, NULL) & 2) != 0) {
+        return 0;
+    }
+    for (i = 0; i < sizeof(name) - 1; i++) {
+        if (mem_bank_peek(ram, (uint16_t)(GEOS_BOOT_NAME + i), NULL) != (uint8_t)name[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ptr_within(int v, int most)
+{
+    return v < 0 ? 0 : v > most ? most : v;
+}
+
+static void ptr_enqueue(const ptr_ent_t *e)
+{
+    if (ctl_ptr_len > 0) {
+        ptr_ent_t *last = &ctl_ptr_queue[ctl_ptr_len - 1];
+
+        /* same button: only where it is now matters. A full queue keeps its
+           newest entry right, so the button cannot stay down for good. */
+        if (last->down == e->down || ctl_ptr_len == PTR_QUEUE) {
+            *last = *e;
+            return;
+        }
+    }
+    ctl_ptr_queue[ctl_ptr_len++] = *e;
+}
+
+/* once a frame: at most one place and one button edge reach the machine */
+static void ptr_drain(void)
+{
+    ptr_ent_t *e = &ctl_ptr_queue[0];
+
+    if (ctl_ptr_len == 0) {
+        return;
+    }
+    if (e->down != ctl_ptr_down && ctl_frame - ctl_ptr_edge_frame < ctl_ptr_hold) {
+        return;
+    }
+    if (geos_is_there()) {
+        int ram = mem_bank_from_name("ram");
+
+        mem_bank_write(ram, GEOS_MOUSE_X, (uint8_t)(e->x & 0xff), NULL);
+        mem_bank_write(ram, GEOS_MOUSE_X + 1, (uint8_t)(e->x >> 8), NULL);
+        mem_bank_write(ram, GEOS_MOUSE_Y, (uint8_t)e->y, NULL);
+    } else if (e->down || !ctl_ptr_down) {
+        return;     /* it waits until GEOS can see it; only a release does not */
+    }
+    if (e->down != ctl_ptr_down) {
+        mouse_button(0, e->down);
+        ctl_ptr_down = e->down;
+        ctl_ptr_edge_frame = ctl_frame;
+    }
+    ctl_ptr_len--;
+    memmove(&ctl_ptr_queue[0], &ctl_ptr_queue[1], (size_t)ctl_ptr_len * sizeof(ptr_ent_t));
+}
+
+static void ptr_command(ctl_cmd_t *c, const char *args)
+{
+    int x, y, w, h, buttons;
+    ptr_ent_t e;
+
+    if (sscanf(args, "%d %d %d %d %d", &x, &y, &w, &h, &buttons) != 5
+        || w < 1 || h < 1 || w > 16384 || h > 16384) {
+        reply_err(c->conn, c->gen, c->seq, "badarg", "PTR <x> <y> <w> <h> <buttons>");
+        return;
+    }
+    x = ptr_within(x, w - 1);
+    y = ptr_within(y, h - 1);
+    e.x = ptr_within(x * PTR_WIDE / w - PTR_LEFT, 319);
+    e.y = ptr_within(y * PTR_HIGH / h - PTR_TOP, 199);
+    e.down = buttons & 1;
+    ptr_enqueue(&e);
+    reply_ok(c->conn, c->gen, c->seq, NULL);
+}
+
 /* ------------------------------------------------------------- dispatch */
 
 static void dispatch(ctl_cmd_t *c)
@@ -1048,7 +1180,14 @@ static void dispatch(ctl_cmd_t *c)
         ctl_pres_shift = 0;
         ctl_mod_edge_frame = ctl_key_edge_frame = -100000;
         memset(ctl_key_state, 0, sizeof(ctl_key_state));
+        if (ctl_ptr_down) {
+            mouse_button(0, 0);
+        }
+        ctl_ptr_down = 0;
+        ctl_ptr_len = 0;
         reply_ok(c->conn, c->gen, c->seq, NULL);
+    } else if (ctl_ptr && strcmp(verb, "PTR") == 0) {
+        ptr_command(c, rest);
     } else if (strcmp(verb, "KEYDUMP") == 0) {
         do_keydump(c->conn, c->gen, c->seq);
     } else if (strcmp(verb, "LAMPS") == 0) {
@@ -1122,6 +1261,7 @@ void vicectl_frame(void)
     }
 
     key_drain();
+    ptr_drain();
 }
 
 /* ---------------------------------------------------------- socket side */
@@ -1257,9 +1397,10 @@ static void *ctl_thread_main(void *arg)
                     ctl_conns[slot].in_len = 0;
                     ctl_conns[slot].out_len = 0;
                     snprintf(banner, sizeof(banner),
-                             VICECTL_PROTO " machine=%s rows=%d cols=%d keys=%d\n",
+                             VICECTL_PROTO " machine=%s rows=%d cols=%d keys=%d%s\n",
                              machine_get_name(), KBD_ROWS, KBD_COLS,
-                             keyconvmap != NULL ? keyconvmap_num_keys : 0);
+                             keyconvmap != NULL ? keyconvmap_num_keys : 0,
+                             ctl_ptr ? " ptr=geos" : "");
                     conn_out(&ctl_conns[slot], banner);
                 }
             }
@@ -1365,6 +1506,8 @@ void vicectl_init(void)
     }
     ctl_lead_frames = (lead_ms * fps + 999) / 1000;
     ctl_trace = env_long("VICE_CTL_TRACE", 0) != 0;
+    ctl_ptr = getenv("VICE_CTL_PTR") != NULL && strcmp(getenv("VICE_CTL_PTR"), "geos") == 0;
+    ctl_ptr_hold = env_long("VICE_CTL_PTR_HOLD", 2);
 
     if (strlen(ctl_path) >= sizeof(sa.sun_path)) {
         log_error(ctl_log, "VICE_CTL_SOCK path too long: %s", ctl_path);

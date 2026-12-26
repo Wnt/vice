@@ -44,11 +44,26 @@ void mousedrv_mouse_changed(void)
     /* printf("%s\n", __func__); */
 }
 
+/* kernel-hive: the button functions of the emulated mice, for vicectl's PTR */
+static const mouse_func_t *mouse_funcs = NULL;
+
 int mousedrv_resources_init(const mouse_func_t *funcs)
 {
-    /* printf("%s\n", __func__); */
+    mouse_funcs = funcs;
 
     return 0;
+}
+
+void mouse_button(int bnumber, int state)
+{
+    if (mouse_funcs == NULL) {
+        return;
+    }
+    if (bnumber == 0) {
+        mouse_funcs->mbl(state);
+    } else if (bnumber == 1) {
+        mouse_funcs->mbr(state);
+    }
 }
 
 int mousedrv_cmdline_options_init(void)

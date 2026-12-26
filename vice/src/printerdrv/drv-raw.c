@@ -27,6 +27,8 @@
 
 #include "vice.h"
 
+#include <stdlib.h>
+
 /* #define DEBUG_PRINTER */
 
 #include "driver-select.h"
@@ -69,10 +71,39 @@ static void drv_raw_close(unsigned int prnr, unsigned int secondary)
     }
 }
 
+/* kernel-hive: VICE_PRINTER_RAW_CASE=1 keeps in the raw stream what a Commodore
+   printer learns from the secondary address: OPEN 4,4,7 means the character set
+   with lower case. It goes out as that printer's own code for the same thing, 17,
+   which holds to the end of a line and is said again at the start of the next. */
+static int raw_case_wanted(void)
+{
+    static int wanted = -1;
+
+    if (wanted < 0) {
+        const char *v = getenv("VICE_PRINTER_RAW_CASE");
+        wanted = (v != NULL && v[0] == '1');
+    }
+    return wanted;
+}
+
+static int raw_lower_case[NUM_OUTPUT_SELECT];
+static int raw_line_begins[NUM_OUTPUT_SELECT];
+
 static int drv_raw_putc(unsigned int prnr, unsigned int secondary, uint8_t b)
 {
     DBG(("drv_raw_putc(prnr:%u) secondary %u data %02x.", prnr + 4, secondary, b));
 
+    if (raw_case_wanted() && prnr < NUM_OUTPUT_SELECT) {
+        int lower = (secondary == 7);
+
+        if (lower != raw_lower_case[prnr] || (lower && raw_line_begins[prnr])) {
+            raw_lower_case[prnr] = lower;
+            if (output_select_putc(prnr, (uint8_t)(lower ? 17 : 145)) < 0) {
+                return -1;
+            }
+        }
+        raw_line_begins[prnr] = (b == 13);
+    }
     if (output_select_putc(prnr, b) < 0) {
         return -1;
     }

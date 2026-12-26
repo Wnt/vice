@@ -164,7 +164,15 @@ static FILE *fopen_or_pipe(char *name, vice_pid_t *pid)
         archdep_close(fd_rd);   /* We only want to write to the process */
         return archdep_fdopen(fd_wr, MODE_WRITE);
     } else {
-        return fopen(name, MODE_APPEND);
+        /* kernel-hive: every byte goes to the file at once. OPEN and CLOSE of a
+           channel without a name leave no trace on the serial bus, so nothing
+           here ever learns that a printout is done, and what stdio still held
+           (up to a block of the file system, 128 KiB on ZFS) stayed inside. */
+        FILE *fd = fopen(name, MODE_APPEND);
+        if (fd != NULL) {
+            setvbuf(fd, NULL, _IONBF, 0);
+        }
+        return fd;
     }
 }
 
