@@ -41,6 +41,10 @@ void vicectl_init(void);
    vsync_do_vsync(). A no-op when !vicectl_enabled(). */
 void vicectl_frame(void);
 
+/* The activity lamp of a disk drive has changed: unit 0 is device 8, pwm goes
+   from 0 to 1000. Emulation thread only. */
+void vicectl_drive_led(unsigned int unit, unsigned int drive, unsigned int pwm);
+
 void vicectl_shutdown(void);
 
 #endif

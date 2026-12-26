@@ -122,6 +122,12 @@
     parsed: they run from a CPU trap, because a snapshot taken from the frame
     callback saves stale CPU registers (see ctl_snapshot_trap below).
 
+    LAMPS subscribes its connection to the activity lamps of the disk drives.
+    After the OK comes one line per lamp, and one more on every change:
+    "EV LAMP <fd0|fd1> <0|1>", with no sequence number. fd0 and fd1 are the two
+    mechanisms of unit 8, or units 8 and 9. A 1541 dims its lamp by switching it
+    fast; the line goes out when the lamp passes LAMP_LIT, not on every shade.
+
     ENV (all optional; the gate is the only one that must be set):
       VICE_CTL_SOCK       listener path; unset/empty => this file does nothing
                           at all and the binary behaves exactly like upstream
@@ -264,6 +270,11 @@ static int ctl_excl = 0;
 static int ctl_trace = 0;
 static unsigned long ctl_c_key = 0, ctl_c_coalesced = 0, ctl_c_err = 0;
 
+#define LAMP_LIT 300                    /* of the 1000 that is full light */
+#define LAMP_NUM 2
+static int ctl_lamp[LAMP_NUM];
+static struct { int on; unsigned int gen; } ctl_lamp_sub[VICECTL_MAX_CONN];
+
 static log_t ctl_log = LOG_DEFAULT;
 
 /* --------------------------------------------------------------- helpers */
@@ -350,6 +361,43 @@ static void reply_data(int conn, unsigned int gen, const char *seq, const char *
 
     snprintf(buf, sizeof(buf), "%s DATA %s\n", seq, text);
     reply_push(conn, gen, buf);
+}
+
+/* --------------------------------------------------------------- lamps */
+
+void vicectl_drive_led(unsigned int unit, unsigned int drive, unsigned int pwm)
+{
+    unsigned int n = unit + drive;
+    int lit = pwm >= LAMP_LIT;
+    char buf[32];
+    int i;
+
+    if (!vicectl_enabled() || n >= LAMP_NUM || ctl_lamp[n] == lit) {
+        return;
+    }
+    ctl_lamp[n] = lit;
+    snprintf(buf, sizeof(buf), "EV LAMP fd%u %d\n", n, lit);
+    /* A connection that has gone keeps its row until its place is taken; its
+       generation no longer matches, and the line is dropped. */
+    for (i = 0; i < VICECTL_MAX_CONN; i++) {
+        if (ctl_lamp_sub[i].on) {
+            reply_push(i, ctl_lamp_sub[i].gen, buf);
+        }
+    }
+}
+
+static void do_lamps(int conn, unsigned int gen, const char *seq)
+{
+    char buf[32];
+    int i;
+
+    ctl_lamp_sub[conn].on = 1;
+    ctl_lamp_sub[conn].gen = gen;
+    reply_ok(conn, gen, seq, NULL);
+    for (i = 0; i < LAMP_NUM; i++) {
+        snprintf(buf, sizeof(buf), "EV LAMP fd%d %d\n", i, ctl_lamp[i]);
+        reply_push(conn, gen, buf);
+    }
 }
 
 /* --------------------------------------------------------- pacing state */
@@ -1003,6 +1051,8 @@ static void dispatch(ctl_cmd_t *c)
         reply_ok(c->conn, c->gen, c->seq, NULL);
     } else if (strcmp(verb, "KEYDUMP") == 0) {
         do_keydump(c->conn, c->gen, c->seq);
+    } else if (strcmp(verb, "LAMPS") == 0) {
+        do_lamps(c->conn, c->gen, c->seq);
     } else if (strcmp(verb, "SHOT") == 0) {
         struct video_canvas_s *canvas = machine_video_canvas_get(0);
 

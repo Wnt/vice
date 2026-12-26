@@ -53,6 +53,7 @@
 
 #include "uiapi.h"
 #include "uistatusbar.h"
+#include "vicectl.h"
 
 
 /** \brief Statusbar API function to register an elapsed time.
@@ -214,7 +215,7 @@ void ui_display_drive_led(unsigned int drive_number,
                           unsigned int pwm1,
                           unsigned int led_pwm2)
 {
-    /* printf("%s\n", __func__); */
+    vicectl_drive_led(drive_number, drive_base, pwm1);
 }
 
 
