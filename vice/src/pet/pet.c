@@ -674,6 +674,14 @@ int machine_specific_init(void)
     /* initialize print devices */
     printer_init();
 
+    /* kernel-hive: a printer asked for on the command line was attached to the
+       bus before machine_bus_init() emptied the table of devices. The machines
+       with a serial bus attach it again from serial_init(), which the PET never
+       calls, so without this the PET found nobody at device 4. */
+    if (printer_serial_late_init() < 0) {
+        return -1;
+    }
+
     /* Pre-init PET-specific parts of the menus before crtc_init()
        creates a canvas window with a menubar at the top. */
     if (!console_mode) {
