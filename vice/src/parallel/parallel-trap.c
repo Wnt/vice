@@ -76,6 +76,15 @@ static int SerialPtr;
 */
 #define DELAYEDCLOSE
 
+/* kernel-hive: only a drive has a vdrive. Asking for a printer's wrote an error
+   to the log for every byte printed. */
+static struct vdrive_s *trap_vdrive(void)
+{
+    unsigned int dnr = TrapDevice & 0x0f;
+
+    return dnr < DRIVE_UNIT_MIN ? NULL : file_system_get_vdrive(dnr);
+}
+
 static int parallelcommand(void)
 {
     serial_t *p;
@@ -96,7 +105,7 @@ static int parallelcommand(void)
 
     /* which device ? */
     p = serial_device_get(TrapDevice & 0x0f);
-    vdrive = (void *)file_system_get_vdrive(TrapDevice & 0x0f);
+    vdrive = (void *)trap_vdrive();
     channel = TrapSecondary & 0x0f;
 
     /* if command on a channel, reset output buffer... */
@@ -223,7 +232,7 @@ int parallel_trap_attention(int b)
                     TrapSecondary = b;
                     p = serial_device_get(TrapDevice & 0x0f);
 #ifndef DELAYEDCLOSE
-                    vdrive = (void *)file_system_get_vdrive(TrapDevice & 0x0f);
+                    vdrive = (void *)trap_vdrive();
                     if (p->isopen[b & 0x0f] == ISOPEN_OPEN) {
                         (*(p->closef))(vdrive, b & 0x0f);
                     }
@@ -247,7 +256,7 @@ int parallel_trap_attention(int b)
                 /* send talk/listen/unlisten to emulated devices for
                     flushing of REL file write buffer. */
                 if ((TrapDevice & 0x0f) >= DRIVE_UNIT_MIN) {
-                    vdrive = (void *)file_system_get_vdrive(TrapDevice & 0x0f);
+                    vdrive = (void *)trap_vdrive();
                     (*(p->listenf))(vdrive, TrapSecondary & 0x0f);
                 }
             }
@@ -287,7 +296,7 @@ int parallel_trap_sendbyte(uint8_t data)
     }
 
     p = serial_device_get(TrapDevice & 0x0f);
-    vdrive = (void *)file_system_get_vdrive(TrapDevice & 0x0f);
+    vdrive = (void *)trap_vdrive();
 
     if (p->inuse) {
         if (p->isopen[TrapSecondary & 0x0f] == ISOPEN_AWAITING_NAME) {
@@ -332,7 +341,7 @@ int parallel_trap_receivebyte(uint8_t *data, int fake)
     }
 
     p = serial_device_get(TrapDevice & 0x0f);
-    vdrive = (void *)file_system_get_vdrive(TrapDevice & 0x0f);
+    vdrive = (void *)trap_vdrive();
 
     /* first fill up buffers */
 #if 0
