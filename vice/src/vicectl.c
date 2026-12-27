@@ -145,6 +145,18 @@
     A button edge stays for VICE_CTL_PTR_HOLD frames, so a quick click is seen;
     moves between two edges coalesce to the last one.
 
+    A mouse only ever says how far it went, and GEOS relies on that in two
+    places where a visitor's absolute pointer needs help:
+
+    - Opening a menu, GEOS puts its pointer on the first item, and shuts the menu
+      as soon as the pointer is outside. The visitor's is still on the word that
+      was clicked, so it is held back until it comes into the menu or goes
+      somewhere else. A menu also takes the button held down all the way, as the
+      Macintosh's do: let go on an item, that is a click there.
+    - On an icon that is selected already, the deskTop takes the first press of a
+      double click as picking the icon up and the second as laying it down. Such
+      a pair gets the two clicks after it that open the icon.
+
     ENV (all optional; the gate is the only one that must be set):
       VICE_CTL_SOCK       listener path; unset/empty => this file does nothing
                           at all and the binary behaves exactly like upstream
@@ -991,9 +1003,14 @@ static void ctl_snapshot_request(ctl_cmd_t *c, const char *path, int load)
 /* -------------------------------------------------------------- pointer */
 
 /* GEOS 2.0's variables and the text it leaves for whoever wants to start it
-   again ("The Official GEOS Programmer's Reference Guide", appendix) */
+   again ("The Official GEOS Programmer's Reference Guide", appendix; the menu's
+   own ones are the kernel's, seen in a snapshot with a menu open) */
+#define GEOS_MOUSE_ON   0x0030  /* bit 7: there is a pointer */
 #define GEOS_MOUSE_X    0x003a  /* two bytes */
 #define GEOS_MOUSE_Y    0x003c
+#define GEOS_MENU_LEVEL 0x84b7  /* 0: only the bar, or none */
+#define GEOS_MOUSE_TOP  0x84b8  /* the pointer goes no higher */
+#define GEOS_MENU_RECT  0x86c1  /* top, bottom, left (two bytes), right (two) */
 #define GEOS_BOOT_NAME  0xc006
 /* where the VIC-II's 320x200 dots lie in VICE's 384x272 picture (PAL) */
 #define PTR_WIDE        384
@@ -1001,10 +1018,20 @@ static void ctl_snapshot_request(ctl_cmd_t *c, const char *path, int load)
 #define PTR_LEFT        32
 #define PTR_TOP         35
 #define PTR_QUEUE       64
+#define PTR_LEVELS      4
+#define PTR_DOUBLE      30      /* frames: GEOS's own CLICK_COUNT */
+#define PTR_NEAR        4       /* dots */
+#define PTR_PATIENCE    100     /* frames to wait for GEOS to get on */
 
 typedef struct {
     int x, y, down;
+    int edge;       /* the button changes here */
+    int settled;    /* wait until a carried icon is laid down */
 } ptr_ent_t;
+
+typedef struct {
+    int top, bottom, left, right;
+} ptr_rect_t;
 
 static int ctl_ptr = 0;                     /* VICE_CTL_PTR */
 static long ctl_ptr_hold = 2;
@@ -1012,6 +1039,31 @@ static ptr_ent_t ctl_ptr_queue[PTR_QUEUE];  /* emulation thread only */
 static int ctl_ptr_len = 0;
 static int ctl_ptr_down = 0;                /* the button the machine has */
 static long ctl_ptr_edge_frame = -100000;
+static long ctl_ptr_wait_frame = -1;        /* since when the queue waits for GEOS */
+
+/* the menus that are open, the bar first, and whether the visitor has been in
+   the last one */
+static ptr_rect_t ptr_menu[PTR_LEVELS];
+static int ptr_level = 0;
+static int ptr_entered = 1;
+
+/* the last press: its place and frame, the level of the menus and the pointer's
+   highest place before it */
+static ptr_ent_t ptr_press = { -100, -100, 0, 0, 0 };
+static long ptr_press_frame = -100000;
+static int ptr_press_level = 0;
+static int ptr_press_top = 0;
+static int ptr_lays_down = 0;               /* this press lays an icon down again */
+
+static int geos_peek(int addr)
+{
+    return mem_bank_peek(mem_bank_from_name("ram"), (uint16_t)addr, NULL);
+}
+
+static int geos_peek2(int addr)
+{
+    return geos_peek(addr) | (geos_peek(addr + 1) << 8);
+}
 
 static int geos_is_there(void)
 {
@@ -1041,9 +1093,10 @@ static void ptr_enqueue(const ptr_ent_t *e)
     if (ctl_ptr_len > 0) {
         ptr_ent_t *last = &ctl_ptr_queue[ctl_ptr_len - 1];
 
-        /* same button: only where it is now matters. A full queue keeps its
-           newest entry right, so the button cannot stay down for good. */
-        if (last->down == e->down || ctl_ptr_len == PTR_QUEUE) {
+        /* of two moves only the later matters; a press keeps the place it was
+           made at. A full queue keeps its newest entry right, so the button
+           cannot stay down for good. */
+        if ((!last->edge && !e->edge) || ctl_ptr_len == PTR_QUEUE) {
             *last = *e;
             return;
         }
@@ -1051,33 +1104,181 @@ static void ptr_enqueue(const ptr_ent_t *e)
     ctl_ptr_queue[ctl_ptr_len++] = *e;
 }
 
+/* puts entries before everything that waits */
+static void ptr_insert(const ptr_ent_t *e, int n)
+{
+    if (ctl_ptr_len + n > PTR_QUEUE) {
+        return;
+    }
+    memmove(&ctl_ptr_queue[n], &ctl_ptr_queue[0], (size_t)ctl_ptr_len * sizeof(ptr_ent_t));
+    memcpy(&ctl_ptr_queue[0], e, (size_t)n * sizeof(ptr_ent_t));
+    ctl_ptr_len += n;
+}
+
+static void ptr_click_after(const ptr_ent_t *at, int clicks, int settled)
+{
+    ptr_ent_t e[4];
+    int i;
+
+    for (i = 0; i < clicks * 2; i++) {
+        e[i] = *at;
+        e[i].down = !(i & 1);
+        e[i].edge = 1;
+        e[i].settled = settled && i == 0;
+    }
+    ptr_insert(e, clicks * 2);
+}
+
+/* once a frame while GEOS has a pointer: which menus are open */
+static void ptr_look_at_menus(void)
+{
+    int level = geos_peek(GEOS_MENU_LEVEL);
+
+    if (level >= PTR_LEVELS) {
+        level = PTR_LEVELS - 1;
+    }
+    if (level > ptr_level) {
+        ptr_entered = 0;
+    } else if (level < ptr_level) {
+        ptr_entered = 1;
+    }
+    ptr_level = level;
+    ptr_menu[level].top = geos_peek(GEOS_MENU_RECT);
+    ptr_menu[level].bottom = geos_peek(GEOS_MENU_RECT + 1);
+    ptr_menu[level].left = geos_peek2(GEOS_MENU_RECT + 2);
+    ptr_menu[level].right = geos_peek2(GEOS_MENU_RECT + 4);
+}
+
+static int ptr_in_menu(int level, const ptr_ent_t *e)
+{
+    const ptr_rect_t *r = &ptr_menu[level];
+
+    return e->x >= r->left && e->x <= r->right && e->y >= r->top && e->y <= r->bottom;
+}
+
+/* the visitor is still where the open menu was asked for */
+static int ptr_held_back(const ptr_ent_t *e)
+{
+    int level;
+
+    if (ptr_level == 0 || ptr_entered) {
+        return 0;
+    }
+    if (ptr_in_menu(ptr_level, e)) {
+        ptr_entered = 1;
+        return 0;
+    }
+    for (level = 0; level < ptr_level; level++) {
+        if (ptr_in_menu(level, e)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void ptr_put(const ptr_ent_t *e)
+{
+    int ram = mem_bank_from_name("ram");
+
+    mem_bank_write(ram, GEOS_MOUSE_X, (uint8_t)(e->x & 0xff), NULL);
+    mem_bank_write(ram, GEOS_MOUSE_X + 1, (uint8_t)(e->x >> 8), NULL);
+    mem_bank_write(ram, GEOS_MOUSE_Y, (uint8_t)e->y, NULL);
+}
+
+/* nonzero while GEOS has something to finish before it can take this entry */
+static int ptr_must_wait(const ptr_ent_t *e)
+{
+    int wait;
+
+    if (!(geos_peek(GEOS_MOUSE_ON) & 0x80)) {
+        /* it draws a menu, and then puts its pointer there; or it draws
+           something else, and would never hear of a press meanwhile */
+        wait = geos_peek(GEOS_MENU_LEVEL) != 0 || ptr_level != 0
+               || (e->down && !ctl_ptr_down);
+    } else {
+        ptr_look_at_menus();
+        wait = e->settled && geos_peek(GEOS_MOUSE_TOP) != 0;
+        if (e->down && !ctl_ptr_down && ptr_held_back(e)) {
+            /* a press on another word of the bar: first the open menu goes */
+            ptr_put(e);
+            wait = 1;
+        }
+    }
+    if (!wait) {
+        ctl_ptr_wait_frame = -1;
+        return 0;
+    }
+    if (ctl_ptr_wait_frame < 0) {
+        ctl_ptr_wait_frame = ctl_frame;
+    }
+    return ctl_frame - ctl_ptr_wait_frame < PTR_PATIENCE;
+}
+
+static void ptr_pressed(const ptr_ent_t *e)
+{
+    int top = geos_peek(GEOS_MOUSE_TOP);
+
+    ptr_lays_down = ctl_frame - ptr_press_frame < PTR_DOUBLE
+                    && abs(e->x - ptr_press.x) <= PTR_NEAR
+                    && abs(e->y - ptr_press.y) <= PTR_NEAR
+                    && ptr_press_top == 0 && top != 0 && ptr_level == 0;
+    ptr_press = *e;
+    ptr_press_frame = ctl_frame;
+    ptr_press_level = ptr_level;
+    ptr_press_top = top;
+}
+
+static void ptr_released(const ptr_ent_t *e)
+{
+    if (ptr_lays_down) {
+        ptr_lays_down = 0;
+        ptr_click_after(&ptr_press, 2, 1);
+    } else if (ptr_level > ptr_press_level && ptr_entered && ptr_in_menu(ptr_level, e)) {
+        ptr_click_after(e, 1, 0);
+    }
+}
+
 /* once a frame: at most one place and one button edge reach the machine */
 static void ptr_drain(void)
 {
-    ptr_ent_t *e = &ctl_ptr_queue[0];
+    ptr_ent_t e;
+    int geos;
 
     if (ctl_ptr_len == 0) {
         return;
     }
-    if (e->down != ctl_ptr_down && ctl_frame - ctl_ptr_edge_frame < ctl_ptr_hold) {
+    e = ctl_ptr_queue[0];
+    if (e.down != ctl_ptr_down && ctl_frame - ctl_ptr_edge_frame < ctl_ptr_hold) {
         return;
     }
-    if (geos_is_there()) {
-        int ram = mem_bank_from_name("ram");
-
-        mem_bank_write(ram, GEOS_MOUSE_X, (uint8_t)(e->x & 0xff), NULL);
-        mem_bank_write(ram, GEOS_MOUSE_X + 1, (uint8_t)(e->x >> 8), NULL);
-        mem_bank_write(ram, GEOS_MOUSE_Y, (uint8_t)e->y, NULL);
-    } else if (e->down || !ctl_ptr_down) {
+    geos = geos_is_there();
+    if (!geos && (e.down || !ctl_ptr_down)) {
         return;     /* it waits until GEOS can see it; only a release does not */
     }
-    if (e->down != ctl_ptr_down) {
-        mouse_button(0, e->down);
-        ctl_ptr_down = e->down;
-        ctl_ptr_edge_frame = ctl_frame;
+    if (geos && ptr_must_wait(&e)) {
+        return;
+    }
+    if (geos && !ptr_held_back(&e)) {
+        ptr_put(&e);
     }
     ctl_ptr_len--;
     memmove(&ctl_ptr_queue[0], &ctl_ptr_queue[1], (size_t)ctl_ptr_len * sizeof(ptr_ent_t));
+    if (e.down != ctl_ptr_down) {
+        if (geos && e.down) {
+            ptr_pressed(&e);
+        }
+        mouse_button(0, e.down);
+        ctl_ptr_down = e.down;
+        ctl_ptr_edge_frame = ctl_frame;
+        if (ctl_trace) {
+            fprintf(stderr, "vicectl: ptr frame=%ld %d,%d down=%d menu=%d top=%d again=%d\n",
+                    ctl_frame, e.x, e.y, e.down, ptr_level,
+                    geos ? geos_peek(GEOS_MOUSE_TOP) : -1, ptr_lays_down);
+        }
+        if (!e.down) {
+            ptr_released(&e);   /* also while GEOS is busy with the disk */
+        }
+    }
 }
 
 static void ptr_command(ctl_cmd_t *c, const char *args)
@@ -1095,6 +1296,8 @@ static void ptr_command(ctl_cmd_t *c, const char *args)
     e.x = ptr_within(x * PTR_WIDE / w - PTR_LEFT, 319);
     e.y = ptr_within(y * PTR_HIGH / h - PTR_TOP, 199);
     e.down = buttons & 1;
+    e.edge = e.down != (ctl_ptr_len > 0 ? ctl_ptr_queue[ctl_ptr_len - 1].down : ctl_ptr_down);
+    e.settled = 0;
     ptr_enqueue(&e);
     reply_ok(c->conn, c->gen, c->seq, NULL);
 }
@@ -1185,6 +1388,10 @@ static void dispatch(ctl_cmd_t *c)
         }
         ctl_ptr_down = 0;
         ctl_ptr_len = 0;
+        ctl_ptr_wait_frame = -1;
+        ptr_level = 0;
+        ptr_entered = 1;
+        ptr_lays_down = 0;
         reply_ok(c->conn, c->gen, c->seq, NULL);
     } else if (ctl_ptr && strcmp(verb, "PTR") == 0) {
         ptr_command(c, rest);
