@@ -86,6 +86,20 @@ static int raw_case_wanted(void)
     return wanted;
 }
 
+/* kernel-hive: VICE_PRINTER_RAW_SA=1 writes the secondary address before each byte.
+   To an IEEE-488 printer (2022, 4022, 8023) it is what the byte means: text,
+   a format, the lines of a page, the dots of a character, the line spacing. */
+static int raw_sa_wanted(void)
+{
+    static int wanted = -1;
+
+    if (wanted < 0) {
+        const char *v = getenv("VICE_PRINTER_RAW_SA");
+        wanted = (v != NULL && v[0] == '1');
+    }
+    return wanted;
+}
+
 static int raw_lower_case[NUM_OUTPUT_SELECT];
 static int raw_line_begins[NUM_OUTPUT_SELECT];
 
@@ -93,7 +107,11 @@ static int drv_raw_putc(unsigned int prnr, unsigned int secondary, uint8_t b)
 {
     DBG(("drv_raw_putc(prnr:%u) secondary %u data %02x.", prnr + 4, secondary, b));
 
-    if (raw_case_wanted() && prnr < NUM_OUTPUT_SELECT) {
+    if (raw_sa_wanted()) {
+        if (output_select_putc(prnr, (uint8_t)(secondary & 0x1f)) < 0) {
+            return -1;
+        }
+    } else if (raw_case_wanted() && prnr < NUM_OUTPUT_SELECT) {
         int lower = (secondary == 7);
 
         if (lower != raw_lower_case[prnr] || (lower && raw_line_begins[prnr])) {
