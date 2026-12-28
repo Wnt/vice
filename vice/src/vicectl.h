@@ -45,6 +45,10 @@ void vicectl_frame(void);
    from 0 to 1000. Emulation thread only. */
 void vicectl_drive_led(unsigned int unit, unsigned int drive, unsigned int pwm);
 
+/* A drive's motor went on or off, or its head took a step: who asked for LAMPS
+   is told, for the sound of it. `ms` is the machine's own time. */
+void vicectl_drive_motion(unsigned long ms, unsigned int unit, const char *what, int a, int b);
+
 void vicectl_shutdown(void);
 
 #endif

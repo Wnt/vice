@@ -127,6 +127,9 @@
     "EV LAMP <fd0|fd1> <0|1>", with no sequence number. fd0 and fd1 are the two
     mechanisms of unit 8, or units 8 and 9. A 1541 dims its lamp by switching it
     fast; the line goes out when the lamp passes LAMP_LIT, not on every shade.
+    It is told of the motions of the drives as well, for the sound of them:
+    "EV DRIVE <ms> <fd0|fd1> motor <0|1> 0" and "EV DRIVE <ms> <fd0|fd1> step
+    <half track it leaves> <-1|1>", <ms> being the machine's own time.
 
     POINTER (VICE_CTL_PTR=geos, a C64 station that runs GEOS).
 
@@ -412,6 +415,22 @@ void vicectl_drive_led(unsigned int unit, unsigned int drive, unsigned int pwm)
     snprintf(buf, sizeof(buf), "EV LAMP fd%u %d\n", n, lit);
     /* A connection that has gone keeps its row until its place is taken; its
        generation no longer matches, and the line is dropped. */
+    for (i = 0; i < VICECTL_MAX_CONN; i++) {
+        if (ctl_lamp_sub[i].on) {
+            reply_push(i, ctl_lamp_sub[i].gen, buf);
+        }
+    }
+}
+
+void vicectl_drive_motion(unsigned long ms, unsigned int unit, const char *what, int a, int b)
+{
+    char buf[80];
+    int i;
+
+    if (!vicectl_enabled() || unit >= LAMP_NUM) {
+        return;
+    }
+    snprintf(buf, sizeof(buf), "EV DRIVE %lu fd%u %s %d %d\n", ms, unit, what, a, b);
     for (i = 0; i < VICECTL_MAX_CONN; i++) {
         if (ctl_lamp_sub[i].on) {
             reply_push(i, ctl_lamp_sub[i].gen, buf);

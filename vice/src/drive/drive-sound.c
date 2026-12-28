@@ -30,7 +30,10 @@
 #include "drive.h"
 #include "drive-resources.h"
 #include "drive-sound.h"
+#include "machine.h"
+#include "maincpu.h"
 #include "sound.h"
+#include "vicectl.h"
 
 static const signed char hum[] = {
     0, -1, -2, -3, -2, 0, 3, 5, 6, 5, 3, 0, -3, -5, -6, -4, -2, 1, 2, 3, 3, 3,
@@ -1608,8 +1611,15 @@ static sound_chip_t drive_sound = {
     0                                      /* sound chip enabled flag, toggled upon device (de-)activation */
 };
 
+/* The machine's own time in milliseconds */
+static unsigned long now_ms(void)
+{
+    return (unsigned long)((double)maincpu_clk * 1e3 / (double)machine_get_cycles_per_second());
+}
+
 void drive_sound_update(int i, int unit)
 {
+    vicectl_drive_motion(now_ms(), (unsigned int)unit, "motor", i == DRIVE_SOUND_MOTOR_ON, 0);
     if (!drive_sound_emulation) {
         drive_sound.chip_enabled = 0;
         return;
@@ -1629,6 +1639,7 @@ void drive_sound_update(int i, int unit)
 
 void drive_sound_head(int track, int dir, int unit)
 {
+    vicectl_drive_motion(now_ms(), (unsigned int)unit, "step", track, dir);
     if (!drive_sound_emulation) {
         drive_sound.chip_enabled = 0;
         return;
