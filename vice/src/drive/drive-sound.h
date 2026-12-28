@@ -32,6 +32,8 @@
 
 void drive_sound_update(int i, int unit);
 void drive_sound_head(int track, int step, int unit);
+/* Tells the listeners of vicectl what a drive does that makes its noise otherwise, or none */
+void drive_sound_tell(int unit, const char *what, int a, int b);
 
 void drive_sound_stop(void);
 void drive_sound_init(void);

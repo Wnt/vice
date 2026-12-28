@@ -1617,9 +1617,14 @@ static unsigned long now_ms(void)
     return (unsigned long)((double)maincpu_clk * 1e3 / (double)machine_get_cycles_per_second());
 }
 
+void drive_sound_tell(int unit, const char *what, int a, int b)
+{
+    vicectl_drive_motion(now_ms(), (unsigned int)unit, what, a, b);
+}
+
 void drive_sound_update(int i, int unit)
 {
-    vicectl_drive_motion(now_ms(), (unsigned int)unit, "motor", i == DRIVE_SOUND_MOTOR_ON, 0);
+    drive_sound_tell(unit, "motor", i == DRIVE_SOUND_MOTOR_ON, 0);
     if (!drive_sound_emulation) {
         drive_sound.chip_enabled = 0;
         return;
@@ -1639,7 +1644,7 @@ void drive_sound_update(int i, int unit)
 
 void drive_sound_head(int track, int dir, int unit)
 {
-    vicectl_drive_motion(now_ms(), (unsigned int)unit, "step", track, dir);
+    drive_sound_tell(unit, "step", track, dir);
     if (!drive_sound_emulation) {
         drive_sound.chip_enabled = 0;
         return;

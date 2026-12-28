@@ -129,7 +129,8 @@
     fast; the line goes out when the lamp passes LAMP_LIT, not on every shade.
     It is told of the motions of the drives as well, for the sound of them:
     "EV DRIVE <ms> <fd0|fd1> motor <0|1> 0" and "EV DRIVE <ms> <fd0|fd1> step
-    <half track it leaves> <-1|1>", <ms> being the machine's own time.
+    <half track it leaves> <-1|1>", <ms> being the machine's own time. A drive
+    of the IEEE bus says "seek <track> <track>" instead, from and to.
 
     POINTER (VICE_CTL_PTR=geos, a C64 station that runs GEOS).
 

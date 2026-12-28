@@ -37,6 +37,7 @@
 #include "diskimage.h"
 #include "drive-check.h"
 #include "drive.h"
+#include "drive-sound.h"
 #include "drivetypes.h"
 #include "fdc.h"
 #include "lib.h"
@@ -80,6 +81,43 @@ typedef struct fdc_t {
  */
 static fdc_t fdc[NUM_FDC][2];
 
+/*
+ * What the mechanisms do, for the sound of them (vicectl's EV DRIVE). The jobs
+ * are done at once here, so the head's way is told whole, as a seek; the motor
+ * goes on with the first job and rests MOTOR_REST looks at the queue (30 ms
+ * each) after the last. How long a real one runs on is an estimate.
+ */
+#define MOTOR_REST 66
+static int motor_left[NUM_FDC][2];
+
+static void tell_job(unsigned int fnum, unsigned int drv, int from, int to)
+{
+    fdc_t *imgfdc = &fdc[fnum][drv];
+
+    if (DOS_IS_90(fdc[fnum][0].drive_type) || imgfdc->image == NULL) {
+        return;
+    }
+    if (motor_left[fnum][drv] == 0) {
+        drive_sound_tell((int)(fnum + drv), "motor", 1, 0);
+    }
+    motor_left[fnum][drv] = MOTOR_REST;
+    if (from != to && to >= 1 && to <= (int)imgfdc->image->tracks) {
+        drive_sound_tell((int)(fnum + drv), "seek", from, to);
+    }
+}
+
+static void tell_rest(unsigned int fnum, int now)
+{
+    unsigned int drv;
+
+    for (drv = 0; drv < 2; drv++) {
+        if (motor_left[fnum][drv] > 0 && (now || --motor_left[fnum][drv] == 0)) {
+            motor_left[fnum][drv] = 0;
+            drive_sound_tell((int)(fnum + drv), "motor", 0, 0);
+        }
+    }
+}
+
 void fdc_reset(unsigned int fnum, unsigned int drive_type)
 {
     fdc_t *thefdc0 = &fdc[fnum][0];
@@ -89,6 +127,8 @@ void fdc_reset(unsigned int fnum, unsigned int drive_type)
 #ifdef FDC_DEBUG
     log_message(fdc_log, "fdc_reset: drive %u type=%u", fnum, drive_type);
 #endif
+
+    tell_rest(fnum, 1);
 
     saved_image0 = thefdc0->realimage;
     saved_image1 = thefdc1->realimage;
@@ -743,6 +783,7 @@ static uint8_t fdc_do_job_(unsigned int fnum, int buf,
     }
 
     drive = diskunit_context[fnum]->drives[drv];
+    tell_job(fnum, drv, drive->current_half_track / 2, dadr.track);
     drive->current_half_track = 2 * dadr.track;
     imgfdc->last_track = dadr.track;
     imgfdc->last_sector = dadr.sector;
@@ -877,6 +918,7 @@ static void int_fdc(CLOCK offset, void *data)
             alarm_set(sysfdc->fdc_alarm, sysfdc->alarm_clk);
             break;
         case FDC_RUN:
+            tell_rest(fnum, 0);
             /* do not do this for D9090/60 */
             if (!DOS_IS_90(sysfdc->drive_type)) {
                 /* check write protect switch */
